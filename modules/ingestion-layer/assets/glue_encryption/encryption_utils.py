@@ -678,28 +678,45 @@ def detect_sensitive_data(args, spark: SparkSession, df: DataFrame, column_to_ch
 
     # 5) Locate each surviving match within the original text using sequential
     #    str.find — replaces the previous extract_clean_digits/finditer logic.
-    def find_positions(text, matches):  # PRAGMA: no cover
-        """Return ["<start>-<end>", ...] for each match in `matches` against `text`.
+    def find_positions(text, candidates, valid_flags):  # PRAGMA: no cover
+        """Return ["<start>-<end>", ...] for each VALID candidate against `text`.
 
-        Walks left-to-right with a moving cursor so duplicates yield distinct
-        positions. Skipping a match (idx == -1) is tolerated.
+        Walks ALL regex candidates left-to-right with a moving cursor, advancing
+        past invalid candidates too. Otherwise a valid value could be "found"
+        inside an earlier digit run that failed BIN/Luhn validation, leaving the
+        real PAN unencrypted. Duplicates still yield distinct positions.
+
+        Fails closed: raises if a candidate cannot be located, so a detected
+        value can never be silently skipped and left in plaintext. Error
+        messages carry only indexes, never the value itself.
         """
-        if not matches:
+        if not candidates:
             return []
+        if valid_flags is None or len(valid_flags) != len(candidates):
+            raise ValueError(
+                "find_positions: candidate/validation length mismatch "
+                f"({len(candidates)} candidates, "
+                f"{0 if valid_flags is None else len(valid_flags)} flags)"
+            )
         positions = []
         start = 0  # 0-based index
-        for m in matches:
+        for i, (m, is_valid) in enumerate(zip(candidates, valid_flags)):
             idx = text.find(m, start)  # Python str.find is 0-based
             if idx == -1:
-                continue
-            positions.append(f"{idx}-{idx + len(m)}")
-            start = idx + len(m)  # advance past this match
+                raise ValueError(
+                    f"find_positions: candidate {i} of {len(candidates)} not found "
+                    "in text; refusing to continue with an unplaced value"
+                )
+            if is_valid:
+                positions.append(f"{idx}-{idx + len(m)}")
+            start = idx + len(m)  # advance past every candidate, valid or not
         return positions
 
     find_positions_udf = udf(find_positions, ArrayType(StringType()))
 
     final_df = final_df.withColumn(
-        "filtered_positions", find_positions_udf("orig_text", "filtered_matches")
+        "filtered_positions",
+        find_positions_udf("orig_text", "card_candidates", "valid_card"),
     )
 
     # 6) Bundle into the same struct the downstream code expects.
